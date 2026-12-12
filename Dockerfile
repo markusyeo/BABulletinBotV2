@@ -1,23 +1,25 @@
-# Use an official Python runtime as a parent image
-FROM python:3.12-slim
+FROM python:3.15-slim AS base
 
-# Set the working directory in the container
 WORKDIR /app
+# Use the image's Python, never a uv-downloaded one, and install everything at build time:
+# the container must start without the network (the old `uv run` CMD synced packages on every start).
+ENV UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/local/bin/python3 \
+    UV_LINK_MODE=copy \
+    PYTHONUNBUFFERED=1
 
-# Copy the current directory contents into the container at /app
-COPY . /app
+RUN pip install --no-cache-dir uv
 
-# Install any needed packages specified in requirements.txt
-# We use uv to generate requirements.txt first or just install directly.
-# Since we used uv init, we have pyproject.toml.
-# We'll install uv in the container and use it to sync.
-RUN pip install uv
+# Dependencies first, so code changes rebuild in seconds.
+COPY pyproject.toml uv.lock .python-version ./
+RUN uv sync --frozen --no-dev --no-install-project
 
-# Sync dependencies
-RUN uv sync --no-dev
+COPY . .
 
-# Make port 80 available to the world outside this container (optional, not needed for polling bot)
-# EXPOSE 80
+# `docker build --target test .` then run it: the test suite on the same Python as production.
+FROM base AS test
+RUN uv sync --frozen --no-install-project
+CMD ["/app/.venv/bin/python", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 
-# Run the application as a module so package imports resolve
-CMD ["uv", "run", "python", "-m", "app.main"]
+FROM base AS bot
+CMD ["/app/.venv/bin/python", "-m", "app.main"]

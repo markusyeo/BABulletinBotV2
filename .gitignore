@@ -12,3 +12,9 @@ wheels/
 # Local config and cache
 .env
 bulletin_cache/
+
+# Saved container logs (contain user names and ids)
+logs/
+
+# Local Bot API server state
+bot_api_data/

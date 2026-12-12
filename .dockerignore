@@ -7,3 +7,6 @@ __pycache__
 *.pyc
 *.pyo
 README.md
+logs
+bot_api_data
+.pytest_cache
