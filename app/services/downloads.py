@@ -6,7 +6,7 @@ from typing import Tuple
 import requests
 from tenacity import retry, stop_after_attempt, wait_fixed
 
-from app.utils.common import ensure_dir, resolve_filename, CACHE_DIR
+from app.utils.common import CACHE_DIR, ensure_dir, resolve_filename, write_file
 from app.utils.http import http_headers
 
 LOGGER = logging.getLogger(__name__)
@@ -21,14 +21,10 @@ def _derive_download_url(view_url: str) -> str:
 
 
 def _persist_file(content: bytes, cache_dir: str, filename: str) -> str:
+    # Always rewrite: the songbook keeps its file name from week to week while its content changes.
     ensure_dir(cache_dir)
     filepath = os.path.join(cache_dir, filename)
-    if os.path.exists(filepath):
-        LOGGER.info("File already cached: %s", filepath)
-        return filepath
-
-    with open(filepath, "wb") as destination:
-        destination.write(content)
+    write_file(filepath, content)
     LOGGER.info("Cached file at %s", filepath)
     return filepath
 

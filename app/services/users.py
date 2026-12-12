@@ -1,4 +1,7 @@
-"""Who uses the bot: one SQLite row per user plus daily command counts, for /stats and /announce."""
+"""Who uses the bot and how it went: users, daily command counts, every request and every file sent.
+
+Feeds /stats, the Sunday digest and /announce.
+"""
 
 import os
 import sqlite3
@@ -27,6 +30,24 @@ CREATE TABLE IF NOT EXISTS command_usage (
     count   INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (day, command)
 );
+-- One row per handled command or button tap: how long the bot took and whether it worked.
+CREATE TABLE IF NOT EXISTS requests (
+    ts      INTEGER NOT NULL,
+    user_id INTEGER,
+    action  TEXT NOT NULL,     -- "/bulletin", "bulletin: gathering", "e-reader: format", ...
+    ms      INTEGER NOT NULL,
+    ok      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS requests_ts ON requests (ts);
+-- One row per file that reached someone.
+CREATE TABLE IF NOT EXISTS deliveries (
+    ts      INTEGER NOT NULL,
+    user_id INTEGER,
+    file    TEXT NOT NULL,     -- "bulletin", "outline", "outline_doc", "songbook", "ebook" or a Linktree command
+    variant TEXT,              -- gathering ("2pm"), or device and format for e-reader files
+    how     TEXT               -- "cached", "link" or "upload"
+);
+CREATE INDEX IF NOT EXISTS deliveries_ts ON deliveries (ts);
 """
 
 
@@ -35,6 +56,10 @@ class UserStore:
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._lock = threading.Lock()
         with self._lock, self._conn:
+            # WAL with synchronous=NORMAL skips the per-write fsync, which on an SD card can take
+            # tens of milliseconds and these writes happen on every update.
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(SCHEMA)
 
     def record(self, user_id: int, name: str, username: str | None, private: bool,
@@ -64,6 +89,28 @@ class UserStore:
                     """,
                     (_local_day(now), command),
                 )
+
+    def log_request(self, user_id: int | None, action: str, ms: int, ok: bool, now: float | None = None) -> None:
+        now = int(now if now is not None else time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO requests (ts, user_id, action, ms, ok) VALUES (?, ?, ?, ?, ?)",
+                (now, user_id, action[:40], int(ms), int(ok)),
+            )
+
+    def log_delivery(self, user_id: int | None, file: str, variant: str | None, how: str | None,
+                     now: float | None = None) -> None:
+        now = int(now if now is not None else time.time())
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO deliveries (ts, user_id, file, variant, how) VALUES (?, ?, ?, ?, ?)",
+                (now, user_id, file[:40], (variant or "")[:60], how),
+            )
+
+    def query(self, sql: str, *args) -> list[tuple]:
+        """Read-only queries for the insights report."""
+        with self._lock:
+            return self._conn.execute(sql, args).fetchall()
 
     def import_known(self, user_ids) -> int:
         """Add users known only from the old per-user settings file; returns how many were new."""

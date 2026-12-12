@@ -19,14 +19,15 @@ from .drive import (
     clean_google_drive_link,
 )
 from .cache import CacheStore, CACHE
-from .fetch import Document, resolve_drive_document, resolve_outline_pdf, resolve_outline_doc, resolve_songbook
+from .fetch import FileSource, FileUnavailable, drive_file_source, outline_file_source, send_file, songbook_source
 
 __all__ = [
-    "Document",
-    "resolve_drive_document",
-    "resolve_outline_pdf",
-    "resolve_outline_doc",
-    "resolve_songbook",
+    "FileSource",
+    "FileUnavailable",
+    "drive_file_source",
+    "outline_file_source",
+    "send_file",
+    "songbook_source",
     "fetch_linktree",
     "DriveLink",
     "find_bulletin_links",

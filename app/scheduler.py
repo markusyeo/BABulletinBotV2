@@ -1,19 +1,30 @@
-"""Scheduled Linktree refresh and admin notifications."""
+"""Scheduled jobs (Linktree refresh, cache warm-up, connection keep-alive, Sunday digest) and admin alerts."""
 
 import logging
 import os
 import time as clock
 from datetime import time
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from telegram.ext import Application, ContextTypes
 
 from app.admin import send_to_admin
 from app.bot import file_command_summary, refresh_drive_link_commands
+from app.insights import weekly_report
+from app.warm import warm_all
 
 LOGGER = logging.getLogger(__name__)
 
 JOB_NAME = "auto_refresh"
+# Outlines often go up on Sunday morning, after the midnight refresh; these runs cache them before people ask.
+SUNDAY_WARM_HOURS = (6, 7, 8, 9, 10, 11, 13)
+# Telegram kept an idle connection open for 400 s when measured, and the bot keeps it for 300 s;
+# a request every 4 minutes means the next reply never pays the ~0.5 s handshake.
+KEEP_WARM_SECONDS = 240
+DIGEST_TIME = time(21, 0)
+# Touched after every successful keep-alive request; the container health check reads its age.
+HEARTBEAT_FILE = Path("/tmp/bot-heartbeat")
 RETRY_DELAY_SECONDS = 600
 MAX_RETRIES = 3
 ERROR_ALERT_COOLDOWN_SECONDS = 600
@@ -40,6 +51,42 @@ def schedule_auto_refresh(application: Application) -> None:
     LOGGER.info("Auto-refresh scheduled weekly (Sat night/Sun 00:00) at %02d:%02d %s", hour, minute, timezone.key)
 
 
+def schedule_background_jobs(application: Application) -> None:
+    timezone = ZoneInfo(os.getenv("TIMEZONE", "Asia/Singapore"))
+    for hour in SUNDAY_WARM_HOURS:
+        application.job_queue.run_daily(warm_job, time=time(hour, 0, tzinfo=timezone), days=(0,), name=f"warm_{hour}")
+    application.job_queue.run_once(warm_job, 30, name="warm_startup")
+    application.job_queue.run_repeating(keep_connection_warm, KEEP_WARM_SECONDS, first=KEEP_WARM_SECONDS,
+                                        name="keep_warm")
+    application.job_queue.run_daily(send_digest, time=DIGEST_TIME.replace(tzinfo=timezone), days=(0,),
+                                    name="sunday_digest")
+
+
+async def warm_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await warm_all(context.application)
+
+
+async def keep_connection_warm(context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        await context.bot.get_me()
+    except Exception as exc:
+        LOGGER.warning("Keep-alive request to Telegram failed: %s", exc)
+        return
+    heartbeat()
+
+
+def heartbeat() -> None:
+    """Proof for the health check that the bot is running and can reach Telegram."""
+    try:
+        HEARTBEAT_FILE.touch()
+    except OSError as exc:
+        LOGGER.warning("Could not write the heartbeat file: %s", exc)
+
+
+async def send_digest(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await send_to_admin(context.bot, weekly_report())
+
+
 async def auto_refresh(context: ContextTypes.DEFAULT_TYPE) -> None:
     attempt = (context.job.data or {}).get("attempt", 0)
     try:
@@ -55,6 +102,7 @@ async def auto_refresh(context: ContextTypes.DEFAULT_TYPE) -> None:
     summary = "\n".join(file_command_summary(context.application)) or "no Drive-backed links found"
     LOGGER.info("Auto-refresh complete: %s", summary.replace("\n", "; "))
     await send_to_admin(context.bot, f"Auto-refresh complete:\n{summary}")
+    await warm_job(context)
 
 
 async def notify_admin_of_error(context: ContextTypes.DEFAULT_TYPE) -> None:

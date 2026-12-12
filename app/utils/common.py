@@ -11,6 +11,14 @@ def ensure_dir(path: str) -> None:
     os.makedirs(path, exist_ok=True)
 
 
+def write_file(path: str, content: bytes) -> None:
+    """Write via a temporary file and a rename, so a reader never sees half a file."""
+    tmp = f"{path}.{os.getpid()}.part"
+    with open(tmp, "wb") as destination:
+        destination.write(content)
+    os.replace(tmp, path)
+
+
 def get_file_checksum(content: bytes) -> str:
     return hashlib.md5(content).hexdigest()
 

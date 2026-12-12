@@ -14,15 +14,19 @@ from telegram import (
 )
 from telegram.ext import CommandHandler, ContextTypes
 
+from app import metrics
 from app.admin import admin_chat_id, is_admin_chat, send_to_admin
 from app.ebook_flow import ebook_button
 from app.services.cache import CACHE
+from app.services.drive import clear_folder_cache
 from app.services.fetch import (
-    Document,
-    resolve_drive_document,
-    resolve_outline_doc,
-    resolve_outline_pdf,
-    resolve_songbook,
+    FileSource,
+    FileUnavailable,
+    drive_file_source,
+    is_cached,
+    outline_file_source,
+    send_file,
+    songbook_source,
 )
 from app.services.linktree import DriveLink, fetch_linktree, find_drive_links_async
 from app.services.outlines import (
@@ -42,6 +46,7 @@ logger = logging.getLogger(__name__)
 DRIVE_LINK_REGISTRY_KEY = "drive_links"
 DRIVE_LINK_HANDLERS_KEY = "drive_link_handlers"
 OUTLINE_KINDS = {"pdf": "PDF", "doc": "Word"}
+OUTLINE_FILES = {"pdf": "outline", "doc": "outline_doc"}  # names used in the delivery stats
 # Gathering picker shown by /bulletin and /outline when the gatherings have different files.
 PICK_PREFIX = "pk"
 PICK_PATTERN = rf"^{PICK_PREFIX}\|"
@@ -145,8 +150,11 @@ def _format_drive_link_commands(context: ContextTypes.DEFAULT_TYPE) -> str:
     )
 
 
-async def refresh_drive_link_commands(application) -> list[DriveLink]:
-    """Fetch Linktree, rebuild Drive file commands, and update Telegram suggestions."""
+async def refresh_drive_link_commands(application, clear_cache: bool = True) -> list[DriveLink]:
+    """Fetch Linktree, rebuild Drive file commands, and update Telegram suggestions.
+
+    At startup the cache is kept: file ids are keyed by Drive file, so a new week's files get new
+    keys anyway, and clearing would make a restart cost everyone the slow first send again."""
     html = await asyncio.to_thread(fetch_linktree, force=True)
     try:
         await refresh_outline_services(application)
@@ -162,14 +170,18 @@ async def refresh_drive_link_commands(application) -> list[DriveLink]:
     for handler in application.bot_data.get(DRIVE_LINK_HANDLERS_KEY, []):
         application.remove_handler(handler)
     # Direct links and Telegram file ids belong to last week's files once Linktree changes.
-    CACHE.clear_all()
+    # (A file re-uploaded as a new version keeps its Drive id.) The warm-up that follows every
+    # refresh sends them again before anyone asks.
+    if clear_cache:
+        CACHE.clear_all()
+        clear_folder_cache()
 
     handlers = []
     registry = {drive_link.command: drive_link for drive_link in drive_links}
     for drive_link in drive_links:
         if is_bulletin(drive_link):
             continue  # every bulletin is reached through /bulletin, which asks for the gathering
-        handler = CommandHandler(drive_link.command, dynamic_drive_link)
+        handler = CommandHandler(drive_link.command, metrics.tracked(dynamic_drive_link))
         application.add_handler(handler)
         handlers.append(handler)
 
@@ -270,8 +282,11 @@ async def refresh(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_message.edit_text(
             f"Refresh complete. Available file commands:\n{command_list}"
         )
+        from app.warm import warm_all  # app.warm imports this module
+        context.application.create_task(warm_all(context.application))
     except Exception as exc:
         logger.error("Error refreshing file commands: %s", exc)
+        metrics.failed()
         await status_message.edit_text(
             "An error occurred while refreshing file commands. Please try again later."
         )
@@ -289,6 +304,7 @@ async def dynamic_drive_link(update: Update, context: ContextTypes.DEFAULT_TYPE)
     )
     drive_link = drive_links.get(command)
     if not drive_link:
+        metrics.failed()
         await message.reply_text(
             "I don't have that file command loaded. Use /refresh and try again."
         )
@@ -304,6 +320,7 @@ async def bulletin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     links = bulletin_links(context.application)
     if not links:
+        metrics.failed()
         await message.reply_text(
             "I couldn't find a bulletin on Linktree right now. Please try again later, "
             "or send /report if it's Sunday and the bulletin should be up."
@@ -343,6 +360,7 @@ async def pick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         links = bulletin_links(context.application)
         chosen = links if value == PICK_ALL else [link for link in links if link.command == value]
         if not chosen:
+            metrics.failed()
             await query.edit_message_text("That bulletin isn't on Linktree any more. Send /bulletin to pick again.")
             return
         await query.edit_message_text(f"Bulletin: {', '.join(gathering_label(link.label) for link in chosen)}")
@@ -353,10 +371,12 @@ async def pick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             services = await discover_outline_services_async()
         except Exception as exc:
             logger.error("Error listing outline gatherings: %s", exc)
+            metrics.failed()
             await query.edit_message_text("An error occurred while fetching the outline. Please try again later.")
             return
         chosen = services if value == PICK_ALL else [service for service in services if service.slug == value]
         if not chosen:
+            metrics.failed()
             await query.edit_message_text("That outline isn't in the Drive folder any more. Send /outline to pick again.")
             return
         await query.edit_message_text(
@@ -366,61 +386,77 @@ async def pick_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _send_drive_link(message, drive_link: DriveLink):
-    status_message = await message.reply_text(f"Fetching {drive_link.label}... please wait.")
-    try:
-        doc = await resolve_drive_document(drive_link, CACHE)
-        if not doc.found:
-            await status_message.edit_text(
-                f"Sorry, I couldn't prepare '{drive_link.label}' for download."
-            )
-            return
+    bulletin_file = is_bulletin(drive_link)
+    await _deliver_file(
+        message,
+        drive_file_source(drive_link.url, drive_link.label, drive_link.command),
+        markup=ebook_button(drive_source_id(drive_link.command)),
+        file="bulletin" if bulletin_file else drive_link.command,
+        variant=gathering_label(drive_link.label) if bulletin_file else None,
+        waiting_text=f"Fetching {drive_link.label}... one moment.",
+        failure_text=f"Sorry, I couldn't prepare '{drive_link.label}' for download.",
+    )
 
-        await status_message.edit_text(f"Sending {drive_link.label}...")
-        markup = ebook_button(drive_source_id(drive_link.command))
-        if doc.telegram_ref:
-            await message.reply_document(document=doc.telegram_ref, reply_markup=markup)
-        elif doc.filepath:
-            with open(doc.filepath, "rb") as fh:
-                sent = await message.reply_document(document=fh, filename=doc.filename, reply_markup=markup)
-            if sent.document and doc.drive_file_id:
-                CACHE.set_file_id_for_drive_id(doc.drive_file_id, sent.document.file_id)
-                CACHE.set_file_id_for_url(drive_link.url, sent.document.file_id)
-        await status_message.delete()
-    except Exception as exc:
-        logger.error("Error sending dynamic file '%s': %s", drive_link.label, exc)
-        await status_message.edit_text(
-            "An error occurred while fetching the file. Please try again later."
+
+async def _deliver_file(message, source: FileSource, *, markup, file: str, variant: str | None,
+                        waiting_text: str, failure_text: str, caption: str | None = None) -> None:
+    """Send one file. A file Telegram already has goes out at once with no "please wait" message;
+    only the first send of the week, which can take a while, says it is fetching."""
+    status = None if is_cached(source) else await message.reply_text(waiting_text)
+
+    async def send(document, filename):
+        return await message.reply_document(
+            document=document, filename=filename, caption=caption, reply_markup=markup
         )
+
+    try:
+        how = await send_file(send, source)
+    except FileUnavailable:
+        text = failure_text
+    except Exception as exc:
+        logger.error("Error sending '%s': %s", source.label, exc)
+        text = "An error occurred while fetching the file. Please try again later."
+    else:
+        metrics.delivered(file, variant, how)
+        if status is not None:
+            await _delete_quietly(status)
+        return
+    metrics.failed()
+    if status is not None:
+        await status.edit_text(text)
+    else:
+        await message.reply_text(text)
+
+
+async def _delete_quietly(message) -> None:
+    try:
+        await message.delete()
+    except Exception as exc:
+        logger.info("Could not delete a status message: %s", exc)
 
 
 async def songbook(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = _get_message(update)
     if message is None:
         return
-
-    status_message = await message.reply_text("Fetching the latest songbook...")
     try:
-        doc = await resolve_songbook(CACHE)
-        if not doc.found:
-            await status_message.edit_text("Sorry, I couldn't find the 'Songbook'.")
-            return
-
-        await status_message.edit_text("Sending songbook...")
-        markup = ebook_button("songbook")
-        if doc.telegram_ref:
-            await message.reply_document(document=doc.telegram_ref, reply_markup=markup)
-        elif doc.filepath:
-            with open(doc.filepath, "rb") as fh:
-                sent = await message.reply_document(document=fh, filename=doc.filename, reply_markup=markup)
-            if sent.document and doc.source_url:
-                CACHE.set_file_id_for_name(doc.filename, sent.document.file_id)
-                CACHE.set_file_id_for_url(doc.source_url, sent.document.file_id)
-        await status_message.delete()
+        source = await songbook_source()
     except Exception as exc:
-        logger.error("Error in songbook command: %s", exc)
-        await status_message.edit_text(
-            "An error occurred while fetching the songbook. Please try again later."
-        )
+        logger.error("Error finding the songbook link: %s", exc)
+        source = None
+    if source is None:
+        metrics.failed()
+        await message.reply_text("Sorry, I couldn't find the 'Songbook'.")
+        return
+    await _deliver_file(
+        message,
+        source,
+        markup=ebook_button("songbook"),
+        file="songbook",
+        variant=None,
+        waiting_text="Fetching the latest songbook... one moment.",
+        failure_text="Sorry, I couldn't find the 'Songbook'.",
+    )
 
 
 async def outline(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -440,6 +476,7 @@ async def _outline_command(update: Update, kind: str):
         services = await discover_outline_services_async()
     except Exception as exc:
         logger.error("Error listing outline gatherings: %s", exc)
+        metrics.failed()
         await message.reply_text("An error occurred while fetching the outline. Please try again later.")
         return
     if len(services) > 1:
@@ -454,51 +491,32 @@ async def _outline_command(update: Update, kind: str):
 async def _send_outlines(message, kind: str, services: list[OutlineService]):
     """Send the outline from each of the given gatherings' folders."""
     kind_label = OUTLINE_KINDS[kind]
-    status_message = await message.reply_text(
-        f"Fetching the sermon outline ({kind_label})... please wait."
-    )
-    try:
-        missing = []
-        for current in services:
-            if not await _send_outline(message, current, kind):
-                missing.append(current.label or "this week")
-        if len(missing) == len(services):
-            await status_message.edit_text(
-                f"Sorry, I couldn't find the sermon outline ({kind_label})."
-            )
-        elif missing:
-            await status_message.edit_text(
-                f"No {kind_label} outline is up yet for: {', '.join(missing)}."
-            )
-        else:
-            await status_message.delete()
-    except Exception as exc:
-        logger.error("Error sending the %s outline: %s", kind, exc)
-        await status_message.edit_text(
-            "An error occurred while fetching the outline. Please try again later."
+    missing = []
+    for service in services:
+        try:
+            source = await outline_file_source(service.folder_url, kind, service.title)
+        except Exception as exc:
+            logger.error("Error reading the %s outline folder: %s", kind, exc)
+            metrics.failed()
+            await message.reply_text("An error occurred while fetching the outline. Please try again later.")
+            return
+        if source is None:
+            missing.append(service.label or "this week")
+            continue
+        await _deliver_file(
+            message,
+            source,
+            markup=ebook_button(outline_source_id(service.slug)),
+            caption=service.title,
+            file=OUTLINE_FILES[kind],
+            variant=service.label or None,
+            waiting_text=f"Fetching the sermon outline ({kind_label})... one moment.",
+            failure_text=f"Sorry, I couldn't prepare the sermon outline ({kind_label}).",
         )
-
-
-async def _send_outline(message, service: OutlineService, kind: str) -> bool:
-    """Send the PDF or Word outline from one gathering's folder; False when the folder has none."""
-    if kind == "pdf":
-        doc = await resolve_outline_pdf(CACHE, service.folder_url)
-    else:
-        doc = await resolve_outline_doc(CACHE, service.folder_url)
-    if not doc.found:
-        return False
-
-    markup = ebook_button(outline_source_id(service.slug))
-    if doc.telegram_ref:
-        await message.reply_document(document=doc.telegram_ref, caption=service.title, reply_markup=markup)
-    elif doc.filepath:
-        with open(doc.filepath, "rb") as fh:
-            sent = await message.reply_document(
-                document=fh, filename=doc.filename, caption=service.title, reply_markup=markup
-            )
-        if sent.document and doc.drive_file_id:
-            CACHE.set_file_id_for_drive_id(doc.drive_file_id, sent.document.file_id)
-    return True
+    if len(missing) == len(services):
+        await message.reply_text(f"Sorry, I couldn't find the sermon outline ({kind_label}). It may not be up yet.")
+    elif missing:
+        await message.reply_text(f"No {kind_label} outline is up yet for: {', '.join(missing)}.")
 
 
 async def report(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -544,6 +562,7 @@ async def _forward_report(update: Update, context: ContextTypes.DEFAULT_TYPE, no
     if delivered:
         await message.reply_text("Thanks, your report has reached the maintainer.")
     else:
+        metrics.failed()
         await message.reply_text("I couldn't deliver your report right now. Please try again later.")
 
 

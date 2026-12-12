@@ -1,4 +1,4 @@
-"""Knowing who uses the bot and reaching them: user tracking, /stats and /announce (admin only)."""
+"""Knowing who uses the bot and reaching them: user tracking, /stats (see app.insights) and /announce."""
 
 import asyncio
 import logging
@@ -10,6 +10,7 @@ from telegram.error import Forbidden, RetryAfter
 from telegram.ext import ContextTypes
 
 from app.admin import is_admin_chat
+from app.insights import weekly_report
 from app.services.users import get_store
 
 LOGGER = logging.getLogger(__name__)
@@ -54,21 +55,7 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.message
     if message is None or not is_admin_chat(message.chat_id):
         return
-    data = get_store().stats()
-    lines = [
-        f"Users: {data['total']} in total, {data['reachable']} reachable by /announce.",
-        f"Active: {data['active_1d']} in the last day, {data['active_7d']} in 7 days, "
-        f"{data['active_30d']} in 30 days.",
-        f"New in the last 7 days: {data['new_7d']}.",
-    ]
-    if data["never_seen"]:
-        lines.append(f"{data['never_seen']} came from before tracking started and haven't been back since.")
-    if data["blocked"]:
-        lines.append(f"{data['blocked']} blocked the bot or deleted their account.")
-    if data["top_commands_7d"]:
-        lines += ["", "Commands, last 7 days:"]
-        lines += [f"/{command}: {count}" for command, count in data["top_commands_7d"]]
-    await message.reply_text("\n".join(lines))
+    await message.reply_text(weekly_report(get_store()))
 
 
 # Sending to everyone can't be undone, so /announce takes three separate confirmations:

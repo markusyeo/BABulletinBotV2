@@ -8,6 +8,8 @@ from app import audience, scheduler
 from app.services.users import UserStore
 
 ADMIN = 999
+# One loop for the module: the announce flow schedules its broadcast on it with create_task.
+LOOP = asyncio.new_event_loop()
 
 
 class Msg:
@@ -42,12 +44,12 @@ def setup(tmp_path, monkeypatch):
         broadcasts.append((text, recipients))
 
     monkeypatch.setattr(audience, "_broadcast", fake_broadcast)
-    context = NS(chat_data={}, application=NS(create_task=lambda coro: asyncio.get_event_loop().create_task(coro)))
+    context = NS(chat_data={}, application=NS(create_task=LOOP.create_task))
     return context, broadcasts
 
 
 def _run(coro):
-    return asyncio.get_event_loop().run_until_complete(coro)
+    return LOOP.run_until_complete(coro)
 
 
 def _button(msg, index=0):

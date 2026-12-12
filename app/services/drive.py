@@ -1,14 +1,16 @@
+import asyncio
 import codecs
 import json
 import logging
 import os
 import re
+import time
 from typing import Optional, Tuple
 
 import requests
 from tenacity import retry, stop_after_attempt, wait_fixed
 
-from app.utils.common import ensure_dir, get_file_checksum, resolve_filename, CACHE_DIR
+from app.utils.common import CACHE_DIR, ensure_dir, get_file_checksum, resolve_filename, write_file
 from app.utils.http import http_headers
 
 LOGGER = logging.getLogger(__name__)
@@ -90,6 +92,60 @@ def fetch_drive_folder(url: Optional[str] = None) -> str:
     return response.text
 
 
+# A Drive folder page takes about a second to load, and /outline used to load it twice per request.
+# A listing younger than FOLDER_FRESH_SECONDS is used as is; an older one, up to FOLDER_STALE_SECONDS,
+# is still used right away while a fresh copy loads in the background.
+FOLDER_FRESH_SECONDS = 60.0
+FOLDER_STALE_SECONDS = 15 * 60.0
+_folder_cache: dict[str, tuple[float, str]] = {}
+_folder_fetches: dict[str, asyncio.Task] = {}
+_now = time.monotonic  # tests swap this out
+
+
+async def get_drive_folder(url: Optional[str] = None, force: bool = False) -> str:
+    """The folder page's HTML, from the short-lived cache when possible."""
+    key = url or os.getenv("OUTLINE_FOLDER_URL") or ""
+    entry = _folder_cache.get(key)
+    if entry and not force:
+        age = _now() - entry[0]
+        if age < FOLDER_FRESH_SECONDS:
+            return entry[1]
+        if age < FOLDER_STALE_SECONDS:
+            _start_folder_fetch(key, url)
+            return entry[1]
+    return await _start_folder_fetch(key, url)
+
+
+def folder_cache_age(url: Optional[str] = None) -> Optional[float]:
+    entry = _folder_cache.get(url or os.getenv("OUTLINE_FOLDER_URL") or "")
+    return None if entry is None else _now() - entry[0]
+
+
+def clear_folder_cache() -> None:
+    _folder_cache.clear()
+
+
+def _start_folder_fetch(key: str, url: Optional[str]) -> asyncio.Task:
+    """One fetch per folder at a time; everyone who needs it waits on the same one."""
+    task = _folder_fetches.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(_fetch_folder_into_cache(key, url))
+        task.add_done_callback(_log_fetch_failure)  # logged once per fetch, however many wait on it
+        _folder_fetches[key] = task
+    return task
+
+
+async def _fetch_folder_into_cache(key: str, url: Optional[str]) -> str:
+    html = await asyncio.to_thread(fetch_drive_folder, url)
+    _folder_cache[key] = (_now(), html)
+    return html
+
+
+def _log_fetch_failure(task: asyncio.Task) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        LOGGER.warning("Drive folder fetch failed: %s", task.exception())
+
+
 FOLDER_MIME = "application/vnd.google-apps.folder"
 
 
@@ -140,7 +196,5 @@ def download_outline(file_id: str, filename_prefix: str = "outline", cache_dir: 
     filename = resolve_filename(response, checksum_fallback)
 
     filepath = os.path.join(cache_dir, filename)
-    with open(filepath, "wb") as destination:
-        destination.write(content)
-
+    write_file(filepath, content)
     return filepath, filename

@@ -11,8 +11,9 @@ import os
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from app.services.cache import CACHE
-from app.services.ebook import DEVICES, UnsupportedSource, convert_to_ebook, get_device
+from app import metrics
+from app.services.ebook import DEVICES, ConvertedBook, DeviceProfile, UnsupportedSource, convert_to_ebook, get_device
+from app.services.fetch import FileSource, send_file
 from app.services.sources import (
     SourceUnavailable,
     fetch_source_file,
@@ -26,6 +27,9 @@ PREFIX = "eb"
 SAVED_DEVICE_KEY = "ebook_device"
 KOBO_DEVICES = {key for key in DEVICES if key.startswith(("clara", "libra", "sage", "elipsa"))}
 CALLBACK_PATTERN = rf"^{PREFIX}\|"
+# Converting a bulletin takes a few seconds of CPU and a few hundred MB on the Pi. With updates now
+# handled in parallel, cap how many run at once; the rest wait their turn without blocking other commands.
+_conversions = asyncio.Semaphore(2)
 
 
 def ebook_button(source_id: str) -> InlineKeyboardMarkup:
@@ -33,6 +37,21 @@ def ebook_button(source_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[
         InlineKeyboardButton("📖 E-reader version (EPUB/KEPUB)", callback_data=f"{PREFIX}|s|{source_id}")
     ]])
+
+
+async def prepare_ebook(application, source_id: str, device: DeviceProfile, fmt: str) -> ConvertedBook:
+    """Download the source and convert it (or find the conversion already on disk)."""
+    source_path = await fetch_source_file(application, source_id)
+    author = os.getenv("EBOOK_AUTHOR", "Bukit Arang Church")
+    async with _conversions:
+        return await asyncio.to_thread(convert_to_ebook, source_path, device, fmt, author)
+
+
+def ebook_file_source(book: ConvertedBook, label: str) -> FileSource:
+    """A converted book as something send_file can resend by file id or upload."""
+    async def download():
+        return book.path, book.filename
+    return FileSource(key=f"name:{book.cache_key}", label=label, download=download)
 
 
 async def ebook_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -101,25 +120,22 @@ async def _deliver(query, context, source_id: str, device_key: str, fmt: str):
     label = source_label(context.application, source_id)
     await _show(query, f"Preparing {label} for {device.name} ({fmt.upper()})…", None)
     try:
-        source_path = await fetch_source_file(context.application, source_id)
-        author = os.getenv("EBOOK_AUTHOR", "Bukit Arang Church")
-        book = await asyncio.to_thread(convert_to_ebook, source_path, device, fmt, author)
+        book = await prepare_ebook(context.application, source_id, device, fmt)
     except (SourceUnavailable, UnsupportedSource) as exc:
+        metrics.failed()
         await query.edit_message_text(str(exc))
         return
     except Exception as exc:
         LOGGER.exception("Ebook conversion failed for %s: %s", source_id, exc)
+        metrics.failed()
         await query.edit_message_text("Sorry, converting that file failed. Please try again later.")
         return
 
-    cached_file_id = CACHE.get_file_id_for_name(book.cache_key)
-    if cached_file_id:
-        await query.message.reply_document(document=cached_file_id, filename=book.filename)
-    else:
-        with open(book.path, "rb") as fh:
-            sent = await query.message.reply_document(document=fh, filename=book.filename)
-        if sent.document:
-            CACHE.set_file_id_for_name(book.cache_key, sent.document.file_id)
+    async def send(document, filename):
+        return await query.message.reply_document(document=document, filename=filename)
+
+    how = await send_file(send, ebook_file_source(book, label))
+    metrics.delivered("ebook", f"{device.name} · {fmt.upper()}", how)
     await query.edit_message_text(f"{label} · {device.name} · {fmt.upper()}")
 
 

@@ -1,11 +1,10 @@
 """Sermon outlines live in one Drive folder, split into a subfolder per gathering (2pm, 830/1045am)."""
 
-import asyncio
 import os
 import re
 from dataclasses import dataclass
 
-from app.services.drive import FOLDER_MIME, fetch_drive_folder, list_folder_items
+from app.services.drive import FOLDER_MIME, fetch_drive_folder, get_drive_folder, list_folder_items
 
 OUTLINE_MIMES = ("application/pdf", "wordprocessingml", "msword")
 OUTLINE_REGISTRY_KEY = "outline_services"
@@ -60,7 +59,14 @@ def _start_minutes(folder_name: str) -> int:
 
 def discover_outline_services(root_url: str | None = None) -> list[OutlineService]:
     """One service per gathering subfolder, plus the root folder if outlines sit there directly."""
-    html = fetch_drive_folder(root_url)
+    return parse_outline_services(fetch_drive_folder(root_url), root_url)
+
+
+async def discover_outline_services_async(root_url: str | None = None) -> list[OutlineService]:
+    return parse_outline_services(await get_drive_folder(root_url), root_url)
+
+
+def parse_outline_services(html: str, root_url: str | None = None) -> list[OutlineService]:
     items = list_folder_items(html)
     folders = sorted(
         ((file_id, name) for file_id, name, mime in items if mime == FOLDER_MIME),
@@ -78,7 +84,3 @@ def discover_outline_services(root_url: str | None = None) -> list[OutlineServic
         used.add(slug)
         services.append(OutlineService(slug, service_label(name), _folder_url(file_id)))
     return services
-
-
-async def discover_outline_services_async(root_url: str | None = None) -> list[OutlineService]:
-    return await asyncio.to_thread(discover_outline_services, root_url)

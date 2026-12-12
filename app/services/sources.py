@@ -3,19 +3,14 @@
 import asyncio
 from dataclasses import dataclass
 
-from app.services.downloads import download_songbook
-from app.services.drive import (
-    download_outline,
-    extract_drive_file_id,
-    extract_outline_file_id,
-    fetch_drive_folder,
-)
+from app.services.drive import extract_drive_file_id, extract_outline_file_id, get_drive_folder
+from app.services.fetch import download_drive_file, download_songbook_file
 from app.services.linktree import DriveLink, fetch_linktree, find_songbook_link
 from app.services.outlines import (
     OUTLINE_REGISTRY_KEY,
     OUTLINE_SOURCE_PREFIX,
     OutlineService,
-    discover_outline_services,
+    discover_outline_services_async,
     outline_source_id,
 )
 
@@ -67,7 +62,7 @@ async def fetch_source_file(application, source_id: str) -> str:
         file_id = extract_drive_file_id(link.url) if link else None
         if not file_id:
             raise SourceUnavailable("That file is no longer listed. Use /refresh and try again.")
-        path, _ = await asyncio.to_thread(download_outline, file_id, filename_prefix=command)
+        path, _ = await download_drive_file(file_id, command)
         return path
 
     if source_id == "songbook":
@@ -75,14 +70,14 @@ async def fetch_source_file(application, source_id: str) -> str:
         url = find_songbook_link(html)
         if not url:
             raise SourceUnavailable("The songbook link is missing from Linktree.")
-        path, _ = await asyncio.to_thread(download_songbook, url)
+        path, _ = await download_songbook_file(url)
         return path
 
     if source_id == "outline" or source_id.startswith(OUTLINE_SOURCE_PREFIX):
         slug = source_id[len(OUTLINE_SOURCE_PREFIX):] if source_id != "outline" else ""
         service = await _find_outline_service(application, slug)
         # The DOCX carries real headings, lists and verse superscripts; the PDF is only a fallback.
-        html = await asyncio.to_thread(fetch_drive_folder, service.folder_url)
+        html = await get_drive_folder(service.folder_url)
         file_id = (
             extract_outline_file_id(html, "wordprocessingml")
             or extract_outline_file_id(html, "application/pdf")
@@ -90,7 +85,7 @@ async def fetch_source_file(application, source_id: str) -> str:
         if not file_id:
             raise SourceUnavailable(f"No {service.title} (DOCX or PDF) was found in the Drive folder.")
         prefix = f"outline_{slug}" if slug else "outline"
-        path, _ = await asyncio.to_thread(download_outline, file_id, filename_prefix=prefix)
+        path, _ = await download_drive_file(file_id, prefix)
         return path
 
     raise SourceUnavailable("Unknown file.")
@@ -100,7 +95,7 @@ async def _find_outline_service(application, slug: str) -> OutlineService:
     services: dict[str, OutlineService] = application.bot_data.get(OUTLINE_REGISTRY_KEY, {})
     service = services.get(slug)
     if service is None:
-        live = await asyncio.to_thread(discover_outline_services)
+        live = await discover_outline_services_async()
         service = next((candidate for candidate in live if candidate.slug == slug), None)
     if service is None:
         if not slug:
