@@ -12,6 +12,7 @@ class Asset:
 class Block:
     kind: str          # h1 | h2 | h3 | p | img | space | raw
     html: str = ""     # inner XHTML for text blocks
+    css_class: str = ""  # for "p": "li l0", "li l1"... on a list point with its number written out
     text: str = ""     # plain text, used for headings and de-duplication
     asset: Asset | None = None
     width_pct: int = 100

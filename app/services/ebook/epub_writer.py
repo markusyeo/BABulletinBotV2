@@ -31,12 +31,18 @@ figure{margin:.8em auto;text-align:center;page-break-inside:avoid;}
 .space{display:block;width:100%;margin:0;}
 figure img{display:inline-block;max-width:100%;height:auto;}
 ul,ol{margin:0 0 .7em 1.25em;padding-left:.5em;}
+p.li{margin:0 0 .4em;padding-left:1.8em;text-indent:-1.8em;}
+p.l1{margin-left:1.5em;}
+p.l2{margin-left:3em;}
+p.l3,p.l4{margin-left:4.5em;}
 li{margin:.25em 0;}
 table{width:100%;border-collapse:collapse;margin:1em 0;font-size:.9em;}
 th,td{border:1px solid #555;padding:4px 6px;text-align:left;vertical-align:top;}
 """.strip()
 
-SENTENCE_RE = re.compile(r"[^.!?]+[.!?]*\s*")
+# Every character lands in exactly one match, so wrapping sentences never drops text
+# (the old pattern skipped punctuation at the start of a run, like the "." after </strong>).
+SENTENCE_RE = re.compile(r"[^.!?]*[.!?]+\s*|[^.!?]+$")
 
 
 def write_epub(book: Book, output_path: str, kepub: bool, author: str) -> None:
@@ -49,11 +55,10 @@ def write_epub(book: Book, output_path: str, kepub: bool, author: str) -> None:
         zf.writestr("META-INF/container.xml", CONTAINER_XML, compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/styles.css", STYLESHEET, compress_type=zipfile.ZIP_DEFLATED)
         for asset in book.assets:
-            zf.writestr(f"OEBPS/images/{asset.name}", asset.data, compress_type=zipfile.ZIP_DEFLATED)
+            # JPEG and PNG are compressed already; deflating them again costs time and saves nothing.
+            zf.writestr(f"OEBPS/images/{asset.name}", asset.data, compress_type=zipfile.ZIP_STORED)
         for index, (title, blocks) in enumerate(chapters, start=1):
-            body = "".join(_block_xhtml(b) for b in blocks)
-            if kepub:
-                body = _kepubify(body)
+            body = _chapter_body(blocks, kepub)
             zf.writestr(f"OEBPS/chapter-{index}.xhtml", _chapter_xhtml(title, body, book.language), compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/nav.xhtml", _nav_xhtml(chapters, book.language), compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("OEBPS/toc.ncx", _ncx(book.title, identifier, chapters), compress_type=zipfile.ZIP_DEFLATED)
@@ -86,7 +91,24 @@ def _chapters(book: Book) -> list[tuple[str, list[Block]]]:
     return chapters
 
 
-def _block_xhtml(block: Block) -> str:
+def _chapter_body(blocks: list[Block], kepub: bool) -> str:
+    """One chapter's body as XHTML: parsed once, tidied, sentence-wrapped for Kobo, serialised once.
+
+    Re-serialising self-closes void elements (<br/>) as XHTML requires. Doing it per chapter rather
+    than per block is what keeps a 300-song songbook from taking seconds."""
+    soup = BeautifulSoup("".join(_block_html(b) for b in blocks), "html.parser")
+    for heading in soup.find_all(["h1", "h2", "h3"]):
+        # Headings get their own typography; drop inline bold/italic but keep links and breaks.
+        for tag in heading.find_all(["strong", "em", "b", "i", "span"]):
+            tag.unwrap()
+        heading.smooth()  # rejoin the text pieces unwrapping leaves, so a heading stays one sentence
+    if not kepub:
+        return soup.decode(formatter="minimal")
+    _wrap_sentences(soup)
+    return f'<div id="book-columns"><div id="book-inner">{soup.decode(formatter="minimal")}</div></div>'
+
+
+def _block_html(block: Block) -> str:
     if block.kind == "img":
         if block.asset is None:
             return ""
@@ -96,27 +118,13 @@ def _block_xhtml(block: Block) -> str:
     if block.kind == "space":
         return f'<div class="space" style="height:{block.height_em}em"></div>'
     if block.kind == "raw":
-        return _xhtml(block.html)
-    if block.kind in ("h1", "h2", "h3"):
-        return f"<{block.kind}>{_heading_inner(block.html)}</{block.kind}>"
-    return f"<{block.kind}>{_xhtml(block.html)}</{block.kind}>"
+        return block.html
+    attrs = f' class="{escape(block.css_class, quote=True)}"' if block.css_class else ""
+    return f"<{block.kind}{attrs}>{block.html}</{block.kind}>"
 
 
-def _heading_inner(html: str) -> str:
-    """Headings get their own typography; drop inline bold/italic but keep links and breaks."""
-    soup = BeautifulSoup(html, "html.parser")
-    for tag in soup.find_all(["strong", "em", "b", "i", "span"]):
-        tag.unwrap()
-    return soup.decode(formatter="minimal")
-
-
-def _xhtml(fragment: str) -> str:
-    """Re-serialise an HTML fragment so void elements are self-closed for XHTML."""
-    return BeautifulSoup(fragment, "html.parser").decode(formatter="minimal")
-
-
-def _kepubify(body_html: str) -> str:
-    soup = BeautifulSoup(body_html, "html.parser")
+def _wrap_sentences(soup: BeautifulSoup) -> None:
+    """Wrap each sentence in the koboSpan Kobo's reader uses for pages and highlights, as kepubify does."""
     paragraph = 0
     for element in soup.find_all(["h1", "h2", "h3", "p", "li", "td", "th", "figure"]):
         paragraph += 1
@@ -124,16 +132,14 @@ def _kepubify(body_html: str) -> str:
         for node in list(element.descendants):
             if not isinstance(node, NavigableString) or not node.strip():
                 continue
-            if node.find_parent(class_="koboSpan") is not None:
-                continue
+            if node.parent.name == "span" and "koboSpan" in node.parent.get("class", ()):
+                continue  # wrapped already, as part of an enclosing <li> or <td>
             for sentence in SENTENCE_RE.findall(str(node)):
                 segment += 1
                 span = soup.new_tag("span", attrs={"class": "koboSpan", "id": f"kobo.{paragraph}.{segment}"})
                 span.string = sentence
                 node.insert_before(span)
             node.extract()
-    inner = soup.decode(formatter="minimal")
-    return f'<div id="book-columns"><div id="book-inner">{inner}</div></div>'
 
 
 # --- package files -----------------------------------------------------------

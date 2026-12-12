@@ -32,7 +32,14 @@ LINE_HEIGHT_SCALE = 1.4
 MAX_NOTE_SPACE_EM = 12.0
 MIN_NOTE_SPACE_EM = 2.5       # anything smaller is a section gap, not room to write
 FOOTER_ZONE_RATIO = 0.78
-JPEG_PIXEL_THRESHOLD = 300_000
+# Photos go in as JPEG (a fifth of the size); flat artwork (logos, QR codes, text panels) stays PNG
+# so its edges stay crisp. Size can't tell them apart, colours can: on a 64-pixel-wide thumbnail,
+# this year's QR codes and logos have at most ~360 colours and photos and illustrations 900 or more.
+PHOTO_MIN_PIXELS = 40_000
+PHOTO_MIN_COLOURS = 600
+COLOUR_SAMPLE_WIDTH = 64
+# A list number ("1.", "a)", "(iv)") that the PDF puts in its own column, left of its text.
+LIST_NUMBER_RE = re.compile(r"^\(?(\d{1,2}|[a-zA-Z]|[ivxIVX]{1,4})[.)]$")
 
 
 def read_pdf(path: str, device: DeviceProfile, title: str) -> Book:
@@ -73,10 +80,11 @@ def _page_lines(page: pymupdf.Page) -> list[_Line]:
         if block["type"] != 0:
             continue
         for line in block["lines"]:
-            spans = [dict(s) for s in line["spans"] if s["text"].strip()]
+            spans = _text_spans(line["spans"])
             if spans:
                 raw.append(spans)
     raw = _fold_floating_superscripts(raw)
+    raw = _attach_list_numbers(raw)
 
     lines: list[_Line] = []
     for spans in raw:
@@ -112,22 +120,66 @@ def _fold_floating_superscripts(raw: list[list[dict]]) -> list[list[dict]]:
     unplaced: list[list[dict]] = []
     for span in floating:
         x0, y0, x1, y1 = span["bbox"]
-        home = None
+        home, best = None, None
         for spans in kept:
             line_size = max(s["size"] for s in spans)
             if span["size"] > SUPERSCRIPT_RATIO * line_size:
                 continue
             ly0 = min(s["bbox"][1] for s in spans); ly1 = max(s["bbox"][3] for s in spans)
             lx0 = min(s["bbox"][0] for s in spans); lx1 = max(s["bbox"][2] for s in spans)
-            if y1 > ly0 - 0.3 * line_size and y0 < ly1 and x0 >= lx0 - line_size and x1 <= lx1 + 2:
-                home = spans
-                break
+            inside = x0 >= lx0 - line_size and x1 <= lx1 + 2
+            # Some exporters set the verse number in a margin, a few points left of the text.
+            in_margin = x1 <= lx0 + 2 and lx0 - x1 < 3 * line_size
+            if y1 > ly0 - 0.3 * line_size and y0 < ly1 and (inside or in_margin):
+                distance = abs(y0 - ly0)
+                if best is None or distance < best:
+                    home, best = spans, distance
         if home is None:
             unplaced.append([span])
             continue
         span["floating"] = True
         _insert_at_x(home, span)
     return kept + unplaced
+
+
+def _text_spans(spans: list[dict]) -> list[dict]:
+    """The spans that carry text. A space set as a span of its own (often in another font, as in
+    "is a| |transformed") is dropped with the rest but kept as a trailing space on the span before."""
+    kept: list[dict] = []
+    for span in spans:
+        if span["text"].strip():
+            kept.append(dict(span))
+        elif kept and span["text"] and not kept[-1]["text"][-1:].isspace():
+            kept[-1]["text"] += " "
+    return kept
+
+
+def _attach_list_numbers(raw: list[list[dict]]) -> list[list[dict]]:
+    """Join a lone list number ("1.", "b)") to the text that starts on its baseline just to the right.
+
+    Bulletins set discussion questions with the number in a hanging column, so the PDF has the
+    number and the question as separate lines that don't overlap and would become separate paragraphs.
+    """
+    numbers = [spans for spans in raw if len(spans) == 1 and LIST_NUMBER_RE.match(spans[0]["text"].strip())]
+    if not numbers:
+        return raw
+    taken: set[int] = set()
+    for number_spans in numbers:
+        number = number_spans[0]
+        nx1, ny0, size = number["bbox"][2], number["bbox"][1], number["size"]
+        best, best_gap = None, None
+        for index, spans in enumerate(raw):
+            if not spans or spans is number_spans or index in taken:  # empty: a number already moved
+                continue
+            first = min(spans, key=lambda s: s["bbox"][0])
+            gap = first["bbox"][0] - nx1
+            if 0 <= gap < 3 * size and abs(first["bbox"][1] - ny0) < 0.5 * size and (best_gap is None or gap < best_gap):
+                best, best_gap = index, gap
+        if best is not None:
+            taken.add(best)
+            raw[best][:0] = [dict(number, text=number["text"].strip() + " ")]
+            number_spans.clear()
+    return [spans for spans in raw if spans]
 
 
 def _insert_at_x(spans: list[dict], floating: dict) -> None:
@@ -379,13 +431,19 @@ def _overlap_y(a: Block, b: Block) -> float:
 
 
 def _drop_repeated_section_headers(blocks: list[Block]) -> None:
-    """Bulletins repeat the section title on every page; keep the first only."""
+    """Bulletins repeat the section title on every page; keep the first only.
+
+    Filtered by position, not with list.remove: blocks compare equal by value, so remove() would
+    delete the first header (the one that starts the section) instead of the repeat."""
+    kept: list[Block] = []
     current = None
-    for block in list(blocks):
+    for block in blocks:
         if block.kind == "h1":
             if block.text == current:
-                blocks.remove(block)
+                continue
             current = block.text
+        kept.append(block)
+    blocks[:] = kept
 
 
 # --- images ------------------------------------------------------------------
@@ -395,7 +453,7 @@ def _page_images(
 ) -> list[Block]:
     blocks: list[Block] = []
     seen: set[tuple[int, int, int, int]] = set()
-    for info in page.get_image_info(xrefs=True):
+    for info in page.get_image_info():  # only positions; xrefs=True would hash every image (seconds)
         rect = pymupdf.Rect(info["bbox"]) & page.rect
         if rect.is_empty or rect.width < MIN_IMAGE_POINTS or rect.height < MIN_IMAGE_POINTS:
             continue
@@ -408,6 +466,14 @@ def _page_images(
         if block:
             blocks.append(block)
     return blocks
+
+
+def _is_photo(pix: pymupdf.Pixmap) -> bool:
+    if pix.width * pix.height < PHOTO_MIN_PIXELS:
+        return False
+    height = max(1, round(pix.height * COLOUR_SAMPLE_WIDTH / pix.width))
+    sample = pymupdf.Pixmap(pix, COLOUR_SAMPLE_WIDTH, height, None)  # counting the full image takes ~50 ms
+    return sample.color_count() >= PHOTO_MIN_COLOURS
 
 
 def _render_region(
@@ -426,7 +492,7 @@ def _render_region(
     except Exception as exc:
         LOGGER.warning("Could not render PDF region on page %s: %s", page.number + 1, exc)
         return None
-    if pix.width * pix.height > JPEG_PIXEL_THRESHOLD:
+    if _is_photo(pix):
         data, ext, media = pix.tobytes("jpeg", jpg_quality=80), "jpg", "image/jpeg"
     else:
         data, ext, media = pix.tobytes("png"), "png", "image/png"
