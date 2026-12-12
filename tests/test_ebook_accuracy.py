@@ -113,6 +113,31 @@ def test_kepub_wrapping_keeps_every_character():
     assert 'id="kobo.1.1"' in wrapped and 'id="kobo.2.1"' in wrapped
 
 
+def test_kepub_headings_and_nested_points():
+    def kepub(html):
+        return _chapter_body([Block(kind="raw", html=html)], kepub=True).removeprefix(
+            '<div id="book-columns"><div id="book-inner">').removesuffix("</div></div>")
+
+    # Bold and italic go from headings, links stay, and the pieces join into one sentence.
+    assert kepub('<h2><strong>Hello</strong> <em>World.</em> <a href="x?a=1&amp;b=2"><b>Link</b></a></h2>') == (
+        '<h2><span class="koboSpan" id="kobo.1.1">Hello World. </span>'
+        '<a href="x?a=1&amp;b=2"><span class="koboSpan" id="kobo.1.2">Link</span></a></h2>')
+    # A sub-point's sentences number on from its point's; the sub-point still counts as a paragraph.
+    assert kepub("<ul>\n<li>One. Two<ul><li>Three.</li></ul></li>\n</ul><p>Four.</p>") == (
+        '<ul>\n<li><span class="koboSpan" id="kobo.1.1">One. </span><span class="koboSpan" id="kobo.1.2">Two</span>'
+        '<ul><li><span class="koboSpan" id="kobo.1.3">Three.</span></li></ul></li>\n</ul>'
+        '<p><span class="koboSpan" id="kobo.3.1">Four.</span></p>')
+
+
+def test_chapter_html_comes_out_as_well_formed_xhtml():
+    def epub(html):
+        return _chapter_body([Block(kind="raw", html=html)], kepub=False)
+
+    assert epub("""<p class="  li   l1 " title='say "hi"'>a  <b>b</b>\n  \n<i>c</i> &amp; &lt;br&gt;<br>x</p>""") == (
+        """<p class="li l1" title='say "hi"'>a  <b>b</b>\n<i>c</i> &amp; &lt;br&gt;<br/>x</p>""")
+    assert epub("<p>unclosed <b>bold</p>stray</i> end") == "<p>unclosed <b>bold</b></p>stray end"
+
+
 def test_photos_become_jpeg_but_flat_artwork_stays_png():
     flat = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 300, 300), False)
     flat.clear_with(255)
