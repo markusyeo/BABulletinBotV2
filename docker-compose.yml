@@ -18,6 +18,9 @@ services:
       - .env
     volumes:
       - ./bulletin_cache:/app/bulletin_cache
+    labels:
+      babulletinbot.autoheal: "true"  # the watchdog restarts it when unhealthy
+      autoheal.stop.timeout: "20"     # time to finish replies and close the database
     # Healthy while the keep-alive request to Telegram (every 4 minutes) keeps succeeding.
     healthcheck:
       test: ["CMD", "/app/.venv/bin/python", "-c",
@@ -49,8 +52,26 @@ services:
       TELEGRAM_STAT: "1"  # statistics page on port 8082, used by the health check
     volumes:
       - ./bot_api_data:/var/lib/telegram-bot-api
+    labels:
+      babulletinbot.autoheal: "true"
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8082/"]
       interval: 30s
       timeout: 5s
       start_period: 20s
+
+  # Watchdog. Docker restarts a container that crashes, but not one that is still running and
+  # marked unhealthy (a hung bot). This restarts those, and only containers labelled
+  # babulletinbot.autoheal=true: the Pi's other containers are never touched. It needs the
+  # Docker socket to do that; the script it runs is short: /docker-entrypoint in the image.
+  autoheal:
+    image: willfarrell/autoheal@sha256:ba795096fcead8d1e7e0fb3bf7f91c9dfc84f962a47ff01c878d56845573e827
+    container_name: babulletinbot-autoheal
+    restart: unless-stopped
+    logging: *logging
+    network_mode: none
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: babulletinbot.autoheal
+      AUTOHEAL_INTERVAL: "30"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock

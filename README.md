@@ -109,6 +109,8 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
+Docker restarts the containers after a crash or a reboot, and each has a health check: the bot is unhealthy once its 4-minute keep-alive call to Telegram has failed for 10 minutes, the Bot API server once its statistics page stops answering. Docker does not restart a container that is running but unhealthy, so a small watchdog (`babulletinbot-autoheal`) does that every 30 seconds. It acts only on containers labelled `babulletinbot.autoheal=true`, so the Pi's other containers are left alone, and it needs the Docker socket to do it. `docker logs babulletinbot-autoheal` lists every restart.
+
 `bulletin_cache/` is mounted into the container and holds downloads, generated ebooks, saved Telegram file ids (`file_ids.json`), the per-user settings file and the database `users.db`. On first start the user table is seeded from the settings file, so people who used the bot before tracking existed can still be reached by `/announce`; they count as active once they use the bot again.
 
 ## Tests
