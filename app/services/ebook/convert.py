@@ -5,11 +5,13 @@ import logging
 import os
 import re
 import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 
 from app.services.ebook.devices import DeviceProfile
 from app.services.ebook.docx_reader import read_docx
 from app.services.ebook.epub_writer import write_epub
+from app.services.ebook.model import Book
 from app.services.ebook.pdf_reader import read_pdf
 from app.utils.common import CACHE_DIR, ensure_dir
 
@@ -21,6 +23,10 @@ SUPPORTED_EXTENSIONS = {".pdf", ".docx"}
 # Part of every cache key: bump it when a change to the converter should replace books already made
 # (on disk and in Telegram's cache), not only books made from now on.
 CONVERTER_VERSION = 2
+# Readings kept in memory. Reading a PDF (laying out its text, rendering its photos) is most of a
+# conversion, and EPUB and KEPUB, or two devices with the same screen, need the same reading:
+# the warm-up builds this week's bulletin for each device and format people use.
+READ_CACHE_SIZE = 4
 
 
 class UnsupportedSource(Exception):
@@ -63,7 +69,7 @@ def convert_to_ebook(
             return result
 
         LOGGER.info("Converting %s -> %s for %s", source_path, fmt, device.name)
-        book = read_pdf(source_path, device, stem) if ext == ".pdf" else read_docx(source_path, stem)
+        book = _read(source_path, ext, digest, stem, device)
         tmp = f"{output}.{os.getpid()}.{threading.get_ident()}.part"
         try:
             write_epub(book, tmp, kepub=(fmt == "kepub"), author=author)
@@ -72,6 +78,27 @@ def convert_to_ebook(
             if os.path.exists(tmp):
                 os.remove(tmp)
     return result
+
+
+_readings: OrderedDict[tuple, Book] = OrderedDict()
+
+
+def _read(source_path: str, ext: str, digest: str, stem: str, device: DeviceProfile) -> Book:
+    """Read the source, or reuse a recent reading of it. Writing a book never changes the reading."""
+    # A PDF's reading depends on the device only through the size and colour its images are rendered at.
+    key = (digest, stem, device.screen_width, device.colour) if ext == ".pdf" else (digest, stem)
+    with _lock_for(f"read:{key}"):
+        with _locks_guard:
+            book = _readings.get(key)
+            if book is not None:
+                _readings.move_to_end(key)
+                return book
+        book = read_pdf(source_path, device, stem) if ext == ".pdf" else read_docx(source_path, stem)
+        with _locks_guard:
+            _readings[key] = book
+            while len(_readings) > READ_CACHE_SIZE:
+                _readings.popitem(last=False)
+        return book
 
 
 _locks: dict[str, threading.Lock] = {}

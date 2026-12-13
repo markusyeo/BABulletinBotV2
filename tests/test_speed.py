@@ -1,5 +1,6 @@
 import asyncio
 import os
+from collections import OrderedDict
 from types import SimpleNamespace as NS
 
 from telegram.error import BadRequest
@@ -155,6 +156,7 @@ def test_same_book_requested_twice_at_once_converts_once(tmp_path, bulletin_pdf,
     converted = []
     real_read = convert.read_pdf
     monkeypatch.setattr(convert, "read_pdf", lambda *a: converted.append(1) or real_read(*a))
+    monkeypatch.setattr(convert, "_readings", OrderedDict())
     device = next(iter(DEVICES.values()))
     results = []
     threads = [threading.Thread(target=lambda: results.append(
@@ -166,6 +168,19 @@ def test_same_book_requested_twice_at_once_converts_once(tmp_path, bulletin_pdf,
         thread.join()
     assert len(converted) == 1 and results[0].path == results[1].path
     assert not [p for p in (tmp_path / "out").iterdir() if p.name.endswith(".part")]
+
+
+def test_formats_and_devices_with_the_same_screen_share_one_reading(tmp_path, bulletin_pdf, monkeypatch):
+    from app.services.ebook import convert, get_device
+
+    reads = []
+    real_read = convert.read_pdf
+    monkeypatch.setattr(convert, "read_pdf", lambda path, device, title: reads.append(device.key) or real_read(path, device, title))
+    monkeypatch.setattr(convert, "_readings", OrderedDict())
+    for device, fmt in [("clara-bw", "epub"), ("clara-bw", "kepub"), ("kindle", "epub"), ("clara-colour", "kepub")]:
+        convert.convert_to_ebook(bulletin_pdf, get_device(device), fmt, "x", cache_dir=str(tmp_path))
+    # Kindle has Clara BW's screen; Clara Colour's images are rendered in colour, so it reads again.
+    assert reads == ["clara-bw", "clara-colour"]
 
 
 def test_drive_files_with_the_same_name_do_not_overwrite_each_other(tmp_path, monkeypatch):
